@@ -740,9 +740,18 @@ def test_diff_and_sandbox_diff_bson_types_decode_document_fields():
         "changes": [
             {
                 "collection": "events",
-                "document_id": oid_hex,
+                "document_id": {"$oid": oid_hex},
+                "document_key": {"$oid": oid_hex},
                 "before": None,
-                "after": ejson_doc,
+                "document": ejson_doc,
+            }
+        ],
+        "conflicts": [
+            {
+                "document_id": {"$oid": oid_hex},
+                "base": {"_id": {"$oid": oid_hex}, "v": {"$numberLong": "1"}},
+                "ours": {"_id": {"$oid": oid_hex}, "v": {"$numberLong": "2"}},
+                "theirs": {"_id": {"$oid": oid_hex}, "v": {"$numberLong": "3"}},
             }
         ],
     }
@@ -751,16 +760,39 @@ def test_diff_and_sandbox_diff_bson_types_decode_document_fields():
     assert sent[0][1] == "http://argon.test/api/v1/projects/p/branches/b/diff?format=ejson"
     assert type(out["lsn"]) is int and out["lsn"] == 10
     assert type(out["total"]) is int and out["total"] == 1
-    after = out["changes"][0]["after"]
-    assert isinstance(after["_id"], ObjectId) and str(after["_id"]) == oid_hex
-    assert isinstance(after["when"], datetime.datetime)
-    assert isinstance(after["amt"], Decimal128) and after["amt"] == Decimal128("2.50")
-    assert isinstance(after["big"], Int64) and after["big"] == 9007199254740995
-    assert isinstance(after["raw"], (bytes, Binary)) and bytes(after["raw"]) == b"\x04\x05\x06"
+    change = out["changes"][0]
+    assert isinstance(change["document_id"], ObjectId) and str(change["document_id"]) == oid_hex
+    assert isinstance(change["document_key"], ObjectId) and str(change["document_key"]) == oid_hex
+    doc = change["document"]
+    assert isinstance(doc["_id"], ObjectId) and str(doc["_id"]) == oid_hex
+    assert isinstance(doc["when"], datetime.datetime)
+    assert isinstance(doc["amt"], Decimal128) and doc["amt"] == Decimal128("2.50")
+    assert isinstance(doc["big"], Int64) and doc["big"] == 9007199254740995
+    assert isinstance(doc["raw"], (bytes, Binary)) and bytes(doc["raw"]) == b"\x04\x05\x06"
+    conflict = out["conflicts"][0]
+    assert isinstance(conflict["document_id"], ObjectId) and str(conflict["document_id"]) == oid_hex
+    assert conflict["base"]["v"] == Int64(1)
+    assert conflict["ours"]["v"] == Int64(2)
+    assert conflict["theirs"]["v"] == Int64(3)
 
     # Sandbox.diff(bson_types=True) delegates to ArgonClient.diff(..., bson_types=True)
     client2, sent2 = _client(dict(REPLY_EVERYTHING, **diff_reply))
     sandbox = client2.create_sandbox("p")
     sb_out = sandbox.diff(bson_types=True)
     assert sent2[-1][1] == "http://argon.test/api/v1/projects/p/branches/sb/diff?format=ejson"
-    assert isinstance(sb_out["changes"][0]["after"]["_id"], ObjectId)
+    assert isinstance(sb_out["changes"][0]["document"]["_id"], ObjectId)
+
+
+def test_bson_types_refuses_literal_dollar_paths_in_unit():
+    diff_reply = {
+        "lsn": 10,
+        "changes": [{"document_id": 1, "document": {"_id": 1}, "literal_dollar_paths": ["details"]}],
+    }
+    client, _ = _client(diff_reply)
+    with pytest.raises(ArgonError, match="details"):
+        client.diff("p", "b", bson_types=True)
+
+    tt_reply = {"lsn": 10, "documents": [{"_id": 1}], "literal_dollar_paths": ["details"]}
+    client2, _ = _client(tt_reply)
+    with pytest.raises(ArgonError, match="details"):
+        client2.time_travel_query("p", "b", "lit", bson_types=True)
