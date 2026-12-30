@@ -295,45 +295,43 @@ class ArgonClient:
     # -- diff / merge / undo ------------------------------------------------
 
     @staticmethod
-    def _decode_ejson(value: Any) -> Any:
-        """Decode canonical Extended JSON values using ``bson.json_util``."""
+    def _decode_fields(item: dict, keys: tuple[str, ...]) -> dict:
+        """Decode the named Extended JSON fields; leave every other field alone."""
         from bson import json_util
 
-        return json_util.loads(json.dumps(value))
+        paths = item.get("literal_dollar_paths")
+        if paths:
+            raise ArgonError(
+                200,
+                f"bson_types=True cannot decode documents with literal dollar-prefixed keys: {', '.join(paths)}",
+            )
+        return {k: json_util.loads(json.dumps(v)) if k in keys else v for k, v in item.items()}
 
     @classmethod
-    def _decode_diff_documents(cls, resp: dict) -> dict:
-        """Decode only document fields in a diff response, leaving counts/LSNs as plain ints."""
+    def _decode_diff(cls, resp: dict) -> dict:
+        """Decode Extended JSON document/id fields in a diff response's changes and conflicts."""
+        fields = {
+            "changes": ("document_id", "document_key", "document", "before"),
+            "conflicts": ("document_id", "base", "ours", "theirs"),
+        }
         out = dict(resp)
-        if isinstance(out.get("documents"), list):
-            out["documents"] = [cls._decode_ejson(doc) for doc in out["documents"]]
-        if isinstance(out.get("changes"), list):
-            decoded_changes = []
-            for change in out["changes"]:
-                if isinstance(change, dict):
-                    item = dict(change)
-                    for key in ("before", "after", "document", "doc"):
-                        if item.get(key) is not None:
-                            item[key] = cls._decode_ejson(item[key])
-                    decoded_changes.append(item)
-                else:
-                    decoded_changes.append(change)
-            out["changes"] = decoded_changes
+        for name, keys in fields.items():
+            out[name] = [cls._decode_fields(item, keys) for item in resp.get(name) or []]
         return out
 
     def diff(self, project: str, branch: str, *, bson_types: bool = False) -> dict:
         """Return branch diff.
 
         When ``bson_types=True``, requests ``format=ejson`` and decodes document
-        fields with ``bson.json_util`` while leaving counts and LSNs as plain
-        integers. Requires an Argon engine newer than 2.13.3 (``argon#325``);
-        older engines ignore ``format=ejson`` and return plain JSON.
+        and id fields with ``bson.json_util`` while leaving counts and LSNs as
+        plain integers. Requires Argon 2.14.0 or later (``argon#325``); older
+        engines ignore ``format=ejson`` and return plain JSON.
         """
         path = self._path("projects", project, "branches", branch, "diff")
         if not bson_types:
             return self._call("GET", path)
         resp = self._call("GET", f"{path}?{urlencode({'format': 'ejson'})}")
-        return self._decode_diff_documents(resp)
+        return self._decode_diff(resp)
 
     def merge_preview(self, project: str, branch: str) -> dict:
         return self._call("POST", self._path("projects", project, "branches", branch, "merge-preview"))
@@ -439,9 +437,9 @@ class ArgonClient:
 
         When ``bson_types=True``, requests ``format=ejson`` and decodes
         ``documents`` entries with ``bson.json_util`` while leaving ``total``
-        and ``lsn`` as plain integers. Requires an Argon engine newer than
-        2.13.3 (``argon#325``); older engines ignore ``format=ejson`` and
-        return plain JSON."""
+        and ``lsn`` as plain integers. Requires Argon 2.14.0 or later
+        (``argon#325``); older engines ignore ``format=ejson`` and return
+        plain JSON."""
         if collection is None and (skip is not None or limit is not None):
             raise ValueError("skip and limit need a collection")
         params = {
@@ -454,9 +452,8 @@ class ArgonClient:
         query = urlencode({k: v for k, v in params.items() if v is not None})
         path = self._path("projects", project, "branches", branch, "time-travel", "query")
         resp = self._call("GET", f"{path}?{query}" if query else path)
-        if bson_types and isinstance(resp.get("documents"), list):
-            resp = dict(resp)
-            resp["documents"] = [self._decode_ejson(doc) for doc in resp["documents"]]
+        if bson_types:
+            resp = self._decode_fields(resp, ("documents",))
         return resp
 
     def entries(
